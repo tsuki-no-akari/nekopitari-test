@@ -24,3 +24,22 @@ main{padding:max(8px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right
 
 /* 0.2.8: privacy and contact notice */
 .privacy-note{border-top:1px solid #aa9060;margin:16px 0 0;padding:12px 4px 4px;text-align:left;font-size:13px;line-height:1.7;color:#f8ead0;overflow-wrap:anywhere}.privacy-note h3{font-size:15px;margin:0 0 8px;text-align:center}.privacy-note summary{cursor:pointer;padding:10px 0;color:#f5db9d}.privacy-note p{margin:8px 0}.privacy-note a{color:#ffe0a1;text-decoration:underline;display:inline-block;padding:8px 0}.privacy-note a:focus-visible,.privacy-note summary:focus-visible{outline:2px solid white;outline-offset:2px}
+
+#challenge{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:10px;font-size:14px}#challenge label{display:inline-flex;align-items:center;gap:4px}#challenge input{width:20px;height:20px;accent-color:#d3b77d}#play.in-game #challenge{display:none}#play.in-game #zoom-toggle{padding:5px 9px;font-size:14px}#zoom-card{position:fixed;z-index:25;left:50%;top:50%;transform:translate(-50%,-50%);width:min(48vw,220px,45dvh);height:auto;aspect-ratio:2/3;padding:0;border:2px solid #eacb83;box-shadow:0 0 0 100vmax #080e2270;background:#18243e}#zoom-card img{width:100%;height:100%;object-fit:contain;display:block}#play.in-game .stats{gap:8px;font-size:13px}#play.in-game #board[data-level="26"],#play.in-game #board[data-level="20"]{grid-template-columns:repeat(var(--cols),minmax(0,1fr))}
+
+/* 1.1.1: compact challenge status and landscape layout */
+#mode-label{font-size:13px;color:#f1d89f;margin:0 0 5px}
+#play:not(.in-game) #mode-label{display:none}
+#play.in-game #board{--card-gap:4px;--layout-cols:var(--cols);--layout-rows:var(--rows);grid-template-columns:repeat(var(--layout-cols),minmax(0,1fr));grid-template-rows:repeat(var(--layout-rows),minmax(0,1fr));gap:var(--card-gap)}
+#play.in-game #board[data-level="26"],#play.in-game #board[data-level="20"]{grid-template-columns:repeat(var(--layout-cols),minmax(0,1fr))}
+#play.in-game .tile{width:min(100%,calc((100cqh - (var(--layout-rows) - 1)*var(--card-gap))/var(--layout-rows)*2/3))}
+#play.in-game .top-nav button{min-height:40px}
+#board[inert],.top-nav button[inert]{pointer-events:none}
+@media (orientation:landscape) and (max-height:600px){
+#play.in-game #board{--layout-cols:var(--wide-cols);--layout-rows:var(--wide-rows);--card-gap:3px;max-width:100%}
+#play.in-game .top-nav button{min-height:34px;padding:4px 9px}
+#play.in-game #mode-label{margin:0 0 2px}
+#play.in-game #status{font-size:12px;min-height:14px}
+#play.in-game{gap:3px}
+#result{padding:12px!important;max-height:90dvh;overflow:auto}
+}
