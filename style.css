@@ -43,3 +43,10 @@ main{padding:max(8px,env(safe-area-inset-top)) max(8px,env(safe-area-inset-right
 #play.in-game{gap:3px}
 #result{padding:12px!important;max-height:90dvh;overflow:auto}
 }
+
+/* 1.1.2: prevent native card hold/selection UI, never suppress ordinary taps. */
+#board,#board .tile,#board .tile *,#zoom-card,#zoom-card *{
+  -webkit-touch-callout:none;-webkit-user-select:none;user-select:none;
+  -webkit-user-drag:none;touch-action:manipulation;
+}
+#zoom-card img{pointer-events:none}
