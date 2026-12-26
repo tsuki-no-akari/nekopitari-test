@@ -1,4 +1,236 @@
 'use strict';
+(()=>{
+// Transport-neutral GA4 preparation. No network, cookies, persistence or SDK.
+const games = ['neko-powan','nekopitari','cat-tarot'];
+const modes = {
+  'neko-powan':['stage','quick','calm'],
+  nekopitari:['classic','challenge'],
+  'cat-tarot':['reading']
+};
+const languages=['ja','en'];
+const outcomes=['clear','fail','finish','timeout','abandon'];
+const ads=['requested','viewed','dismissed','unavailable','error'];
+const purchases=['started','confirmed','cancelled','failed'];
+const difficulties=['easy','normal','hard'];
+function createAnalytics({
+  game, language='ja', enabled=false, release=false, measurementId='',
+  emit=()=>{}, now=()=>performance.now()
+}={}){
+  let consent=false, online=false, visible=true, visited=false, round=null;
+  let lang=languages.includes(language)?language:'ja';
+  const configured=games.includes(game)&&enabled===true&&release===true&&/^G-[A-Z0-9]+$/.test(measurementId);
+  const allowed=()=>configured&&consent&&online;
+  function send(name, fields={}){
+    if(!allowed())return false;
+    try{
+      const result=emit(name,{game_id:game,ui_language:lang,...fields});
+      if(result===false)return false;
+      if(result && typeof result.catch==='function')result.catch(()=>{});
+      return true;
+    }catch{return false;}
+  }
+  function visit(){
+    if(visited)return false;
+    if(send('game_visit')){visited=true;return true;}
+    return false;
+  }
+  function sample(flush=false){
+    if(!round)return;
+    const t=now(), delta=t-round.last;
+    round.last=t;
+    if(allowed() && visible && !round.paused && round.tracked && Number.isFinite(delta)&&delta>=0&&delta<=30000){
+      round.ms+=delta;
+    }
+    if(round.tracked && allowed() && (flush||round.ms>=15000)){
+      const seconds=Math.floor(round.ms/1000);
+      if(seconds>0){
+        send('game_play_time',{...round.fields,play_seconds:seconds});
+        // Never retry a possibly accepted event.
+        round.ms-=seconds*1000;
+      }
+    }
+  }
+  function finish(outcome){
+    if(!round||!outcomes.includes(outcome))return false;
+    sample(true);
+    const old=round;round=null;
+    return old.tracked&&send('game_play_end',{...old.fields,outcome});
+  }
+  return Object.freeze({
+    setConsent(value){
+      if(value!==true){consent=false;visited=false;if(round){round.tracked=false;round.ms=0;}}
+      else consent=true;
+      if(round)round.last=now();
+    },
+    setOnline(value){
+      if(value!==true){online=false;if(round){round.tracked=false;round.ms=0;}}
+      else online=true;
+      if(round)round.last=now();
+    },
+    setVisible(value){sample(true);visible=value===true;},
+    setLanguage(value){
+      if(!languages.includes(value)||value===lang)return false;
+      sample(true);lang=value;return send('game_language_change');
+    },
+    visit,
+    start({mode,stage,difficulty}={}){
+      if(!modes[game]?.includes(mode))return false;
+      if(mode==='stage'&&(!Number.isInteger(stage)||stage<1||stage>1000))return false;
+      if(round)return false;
+      const fields={play_mode:mode};
+      if(mode==='stage')fields.stage_number=stage;
+      if(game==='nekopitari'&&difficulties.includes(difficulty))fields.difficulty=difficulty;
+      const tracked=send('game_play_start',fields);
+      round={fields,tracked,last:now(),ms:0,paused:false};
+      return tracked;
+    },
+    pause(){sample(true);if(round)round.paused=true;},
+    resume(){if(round){round.paused=false;round.last=now();}},
+    tick(){sample();},
+    finish,
+    adOutcome(status){return ads.includes(status)&&send('game_ad_status',{status});},
+    paymentOutcome(status){return purchases.includes(status)&&send('game_payment_status',{status});}
+  });
+}
+
+// Transport injection is restricted to the local verification harness.
+// A restored round is not counted again; only newRound may arm an attempt.
+function createGameAdapter(options){
+ const core=createAnalytics(options);
+ let armed=false, started=false, playing=false, language=options.language||'ja';
+ return Object.freeze({
+  consent(value){core.setConsent(value);core.visit()},
+  online(value){core.setOnline(value);core.visit()},
+  visible(value){core.setVisible(value)},
+  sync(lang,isPlaying){if(lang!==language){language=lang;core.setLanguage(lang)}core.visit();
+   if(playing!==isPlaying){playing=isPlaying;if(playing)core.resume();else core.pause()}
+  },
+  newRound(){if(started)core.finish('abandon');armed=true;started=false},
+  move(fields){if(!armed||started)return;started=true;core.start(fields);if(!playing)core.pause()},
+  end(outcome){if(started)core.finish(outcome);started=false;armed=false},
+  tick(){core.tick()}
+ });
+}
+
+// Basic consent transport; not imported by public/candidate games until policy review.
+// Host can be injected in tests; no network before enable() with released=true.
+function createGoogleAnalyticsTransport({host, released=false, game, measurementId, debug=false, ready=()=>{}}){
+ const pages={'neko-powan':'/neko-powan-test/',nekopitari:'/nekopitari-test/'};
+ const canonical=pages[game]&&'https://tsuki-no-akari.github.io'+pages[game];
+ const eligible=released===true&&measurementId==='G-N37TCRGV00'&&canonical&&
+  (debug ? [canonical+'?ga_debug=1',canonical+'index.html?ga_debug=1'] : [canonical,canonical+'index.html']).includes(host.location?.href);
+ let consent=false,online=false,loaded=false,configured=false,loading=false,owned=false,failed=false,activated=false;
+ const active=()=>eligible&&consent&&online&&!failed;
+ const deny={analytics_storage:'denied',ad_storage:'denied',ad_user_data:'denied',ad_personalization:'denied'};
+ const flag='ga-disable-'+measurementId;
+ function stop(){if(!owned)return;host[flag]=true;if(configured&&activated)host.gtag('consent','update',deny);activated=false}
+ function activate(){
+  if(!active()||!loaded||activated)return;
+  activated=true;
+  host[flag]=false;host.gtag('consent','update',{...deny,analytics_storage:'granted'});
+  if(!configured){
+   host.gtag('js',new Date());
+   host.gtag('config',measurementId,{send_page_view:false,page_location:canonical,page_referrer:'',page_title:game,allow_google_signals:false,allow_ad_personalization_signals:false,...(debug?{debug_mode:true,cookie_prefix:'moon_debug',cookie_path:pages[game]}:{})});
+   configured=true;
+  }
+  ready();
+ }
+ function start(){
+  if(!active()||failed)return;
+  if(loaded){activate();return}
+  if(loading)return;
+  // Do not modify an existing analytics integration or data layer.
+  if(host.gtag||host.dataLayer){failed=true;return}
+  host.dataLayer=[];host.gtag=function(){host.dataLayer.push(arguments)};owned=true;host[flag]=true;
+  host.gtag('consent','default',deny);
+  loading=true;const script=host.document.createElement('script');script.async=true;script.referrerPolicy='no-referrer';
+  script.src='https://www.googletagmanager.com/gtag/js?id='+measurementId;
+  script.onload=()=>{loading=false;loaded=true;activate()};
+  script.onerror=()=>{loading=false;failed=true;stop()};
+  host.document.head.append(script);
+ }
+ return Object.freeze({
+  consent(value){consent=value===true;if(consent)start();else stop()},
+  online(value){online=value===true;if(online)start();else stop()},
+  emit(event,fields){
+   if(!active()||!configured||!loaded)return false;
+   if(!['game_visit','game_language_change','game_play_start','game_play_time','game_play_end'].includes(event))return false;
+   const clean={game_id:game};
+   if(['ja','en'].includes(fields.ui_language))clean.ui_language=fields.ui_language;
+   if((game==='neko-powan'?['stage','quick','calm']:['classic','challenge']).includes(fields.play_mode))clean.play_mode=fields.play_mode;
+   if(clean.play_mode==='stage'&&Number.isInteger(fields.stage_number)&&fields.stage_number>=1&&fields.stage_number<=1000)clean.stage_number=fields.stage_number;
+   if(game==='nekopitari'&&['easy','normal','hard'].includes(fields.difficulty))clean.difficulty=fields.difficulty;
+   if(event==='game_play_time'&&Number.isInteger(fields.play_seconds)&&fields.play_seconds>0&&fields.play_seconds<=60)clean.play_seconds=fields.play_seconds;
+   if(event==='game_play_end'&&['clear','fail','finish','timeout','abandon'].includes(fields.outcome))clean.outcome=fields.outcome;
+   if(event.startsWith('game_play_')&&!clean.play_mode)return false;
+   if(event==='game_play_time'&&!clean.play_seconds)return false;
+   if(event==='game_play_end'&&!clean.outcome)return false;
+   host.gtag('event',event,{...clean,send_to:measurementId,page_location:canonical,page_referrer:'',page_title:game,...(debug?{debug_mode:true,test_run:'developer'}:{})});
+   return true
+  }
+ });
+}
+
+
+// Preview never reads or writes production consent, nor loads the SDK.
+function createConsentRuntime({host,game,release=false,debug=false,now=()=>host.performance.now()}){
+ const key='moon.ga.consent.v1.'+game;
+ let choice='unset',lang='ja',panel=null,target=null,storageFailed=false;
+ const online=()=>host.navigator?.onLine!==false;
+ const persist=()=>{
+  if(!release||debug)return;
+  try{host.localStorage.setItem(key,choice);if(host.localStorage.getItem(key)!==choice)throw Error('storage');storageFailed=false}
+  catch{storageFailed=true;try{host.localStorage.removeItem(key)}catch{}}
+ };
+ const read=()=>{try{const v=host.localStorage.getItem(key);return ['granted','denied'].includes(v)?v:'unset'}catch{return 'unset'}};
+ // Do not resume counting until the transport confirms SDK configuration.
+ const t=createGoogleAnalyticsTransport({host,game,released:release,debug,measurementId:'G-N37TCRGV00',ready:()=>{if(choice==='granted'&&online())a.online(true)}});
+ const a=createGameAdapter({game,measurementId:'G-N37TCRGV00',enabled:release,release,now,emit:t.emit});
+ function apply(){
+  if(choice!=='granted'||!online()){a.online(false);a.consent(choice==='granted');t.consent(false);t.online(false)}
+  else{a.consent(true);t.online(true);t.consent(true)}
+ }
+ function choose(v){choice=v;persist();apply();refresh()}
+ const copy={
+ ja:{title:'利用状況の計測',description:'ゲームの改善のため、Google Analyticsで利用状況を計測します。氏名や相談内容は送りません。分析を拒否しても遊べます。設定からいつでも変更できます。広告の許可とは別です。',yes:'許可する',no:'許可しない',unset:'未選択（送信なし）',granted:'許可済み',denied:'拒否済み',preview:'計測準備中・データ送信なし',debug:'開発者専用テスト（成人の運営者のみ）。許可すると実際のテストデータとブラウザ識別子・端末情報等がGoogleに送信されます。閉じると同意は解除されます。',error:'設定を保存できませんでした。次回も設定を確認してください。'},
+ en:{title:'Usage analytics',description:'Google Analytics helps us improve the game. We do not send names or consultation text. You can play without analytics and change your choice in Settings. This is separate from advertising.',yes:'Allow analytics',no:'Do not allow',unset:'Not selected (no data sent)',granted:'Allowed',denied:'Not allowed',preview:'Analytics preview · no data is sent',debug:'Developer test for adult operators only. Allowing sends real test data, browser identifiers and device information to Google. Consent expires when the page is closed.',error:'Your choice could not be saved. Please check next time.'}
+ };
+ function refresh(){
+  if(!target)return;
+  try{
+   const doc=host.document,c=copy[lang];
+   if(panel&&panel.parentNode===target)panel.remove();
+   panel=doc.createElement('section');panel.className='ga-consent-panel';panel.setAttribute('aria-label',c.title);
+   Object.assign(panel.style,{margin:'12px auto',padding:'10px',maxWidth:'480px',textAlign:'center',fontSize:'13px',border:'1px solid currentColor',borderRadius:'12px'});
+   const add=(tag,value)=>{const e=doc.createElement(tag);e.textContent=value;panel.append(e);return e};
+   add('strong',c.title);add('p',debug?c.debug:c.description);
+   const status=add('p',(!release?c.preview+' / ':'')+c[choice]+(storageFailed?' '+c.error:''));status.setAttribute('role','status');
+   for(const [v,label] of [['granted',c.yes],['denied',c.no]]){
+    const b=add('button',label);b.type='button';b.setAttribute('aria-pressed',String(v===choice));b.style.margin='4px';b.onclick=()=>choose(v);
+   }
+   target.append(panel);
+  }catch{/* UI must not interrupt game rendering. */}
+ }
+ if(release&&!debug)choice=read();
+ a.visible(!host.document?.hidden);apply();
+ const listen=(obj,n,fn)=>obj?.addEventListener?.(n,()=>{try{fn()}catch{}});
+ listen(host,'online',apply);listen(host,'offline',apply);
+ listen(host.document,'visibilitychange',()=>a.visible(!host.document.hidden));
+ listen(host,'pagehide',()=>a.visible(false));listen(host,'pageshow',()=>{apply();a.visible(!host.document.hidden)});
+ if(release){if(!debug)host.addEventListener?.('storage',e=>{if(e.key===key||e.key===null){choice=read();apply();refresh()}});
+ host.setInterval?.(()=>a.tick(),5000)}
+ const safe=fn=>(...args)=>{try{return fn(...args)}catch{}};
+ return Object.freeze({
+  sync:safe((l,p,container)=>{const next=l==='en'?'en':'ja';a.sync(next,p);const changed=next!==lang||target!==container||panel?.parentNode!==container;lang=next;if(target!==container&&panel){panel.remove();panel=null}target=container||null;if(target&&changed)refresh()}),
+  newRound:safe(a.newRound),move:safe(a.move),end:safe(a.end)
+ });
+}
+ try { if(!['https://tsuki-no-akari.github.io/nekopitari-test/?ga_debug=1','https://tsuki-no-akari.github.io/nekopitari-test/index.html?ga_debug=1'].includes(globalThis.location.href))return;
+ const api=createConsentRuntime({host:globalThis,game:'nekopitari',release:true,debug:true});
+ globalThis.GameAnalytics=api; } catch { /* gameplay remains available */ }
+})();
+
+'use strict';
 const supportedLanguages=['ja','en'];
 function normalizeLanguage(value){
  if(typeof value!=='string')return 'ja';
@@ -80,7 +312,7 @@ function updateCardPreviewLanguage(lang){
  if(!cardPreviewEnabled()||!['ja','en'].includes(lang))return false;
  if(active){syncCardPreviewControls();return false;}
  try{localStorage.setItem(cardLanguageKey,lang);if(localStorage.getItem(cardLanguageKey)!==lang)throw Error('language save failed');cardLanguageWriteFailed=false;}catch{cardLanguageWriteFailed=true;syncCardPreviewControls();return false;}
- cardPreviewLang=lang;cardsApplyStatic(lang);zoomUI();soundUI();update();best();
+ cardPreviewLang=lang;cardsApplyStatic(lang);globalThis.GameAnalytics?.sync(lang,!$('play').hidden,!$('settings-panel').hidden?$('settings-panel'):!$('home').hidden?$('home'):null);zoomUI();soundUI();update();best();
  syncCardPreviewControls();
  return true
 }
@@ -116,13 +348,13 @@ function stopMusic(){clearInterval(musicTimer);musicTimer=null;if(musicBus&&audi
 function startMusic(){if(!music||musicTimer!==null)return;try{if(!initAudio())return;musicBus=audio.createGain();musicBus.gain.value=.38;musicBus.connect(audio.destination);musicStep=0;musicNext=audio.currentTime+.08;const hz=n=>440*Math.pow(2,(n-69)/12);const tick=()=>{if(!musicBus||audio.state==='suspended')return;if(musicNext<audio.currentTime)musicNext=audio.currentTime+.04;while(musicNext<audio.currentTime+.2){const bar=Math.floor(musicStep/8)%8,i=musicStep%8,n=melody[bar][i];if(n)note(hz(n),musicNext,.34,.045,musicBus);if(i===0||i===4){note(hz(roots[bar]),musicNext,.65,.034,musicBus);note(hz(roots[bar]+7),musicNext+.04,.57,.019,musicBus)}musicStep++;musicNext+=.34}};tick();musicTimer=setInterval(tick,100)}catch{stopMusic()}}
 function feedback(a,b){const label=streak>1?cardUi(streak+'連続！',streak+' in a row!'):cardUi('ぴたり！','Match!');$('status').textContent=label;for(const el of [a,b]){const fx=document.createElement('span');fx.className='pair-spark';fx.setAttribute('aria-hidden','true');fx.textContent='✧ ✦ ✧';el.append(fx)}const pop=$('match-pop');pop.textContent=label;pop.classList.remove('celebrate');void pop.offsetWidth;pop.classList.add('celebrate');}
 function resultLock(on){for(const el of [$('board'),$('go-home'),$('zoom-toggle'),$('play-settings'),$('start'),$('level'),$('timed'),$('limited'),$('miss-limit'),$('preview')])el.inert=on}
-function stop(){closeZoom();resultLock(false);previewing=false;clearInterval(timer);clearTimeout(pending);timer=pending=null;active=false;first=null;locked=false;started=0;startedWall=null;maxClockMs=0}
-function start(){stop();$('play').classList.add('in-game');windowScroll();moves=matched=elapsed=streak=misses=maxStreak=0;challenge=options();$('match-pop').textContent='';$('match-pop').classList.remove('celebrate');startMusic();tune([[440,0,.18,.04],[659.25,.08,.25,.04],[880,.16,.3,.035]]);const n=Number($('level').value);items=shuffle(shuffle(deck.slice()).slice(0,n).flatMap(id=>[id,id]));const board=$('board');board.replaceChildren();board.dataset.level=String(n);board.style.setProperty('--cols',n===6?4:n===26?7:n===20?6:5);board.style.setProperty('--rows',n===6?3:n===10?4:n===26?8:n===20?7:6);board.style.setProperty('--wide-cols',n===6?6:n===10?10:n===15?10:n===20?10:13);board.style.setProperty('--wide-rows',n===6||n===10?2:n===15?3:4);$('level').disabled=true;$('result').hidden=true;$('status').textContent=cardUi('カードを2枚選んでね。','Choose two cards.');active=true;items.forEach((id,i)=>{const b=document.createElement('button');b.className='tile';b.style.setProperty('--deal',Math.min(i*23,600)+'ms');b.type='button';b.dataset.card=id;if(cardPreviewEnabled())b.dataset.previewIndex=String(i);previewLabel(b,'down',`カード ${i+1} 裏面`);const flip=document.createElement('span');flip.className='flip';for(const [file,cls] of [['back','back'],[id,'front']]){const im=document.createElement('img');im.src='game-assets/'+file+'.webp';im.className=cls;im.alt='';im.draggable=false;flip.append(im)}b.append(flip);b.addEventListener('click',()=>pick(b,i));board.append(b)});if(challenge.preview){previewing=true;locked=true;for(const b of board.children){b.classList.add('open');if(cardPreviewEnabled())previewLabel(b,'up','カード');}$('status').textContent=cardUi('5秒間、カードを覚えてね。','Memorize the cards for 5 seconds.');pending=setTimeout(()=>{for(const b of board.children){b.classList.remove('open');if(cardPreviewEnabled())previewLabel(b,'down','裏面のカード');}previewing=false;locked=false;pending=null;$('status').textContent=cardUi('カードを2枚選んでね。','Choose two cards.');if(challenge.timed)beginClock()},5000)}else if(challenge.timed)beginClock();update();best()}
-function pick(b,i){if(!active||zoomAt!==null||locked||b.disabled||b===first)return;beginClock();if(challenge.timed&&clockMs()>=300000){finish(false,'時間切れ');return}b.classList.add('open');previewLabel(b,'up',`カード ${i+1} ${b.dataset.card}`);flipSound();if(!first){first=b;showZoom(b);return}const a=first;first=null;moves++;locked=true;update();if(a.dataset.card===b.dataset.card){matched++;streak++;maxStreak=Math.max(maxStreak,streak);for(const el of [a,b]){el.classList.add('matched');el.disabled=true;previewLabel(el,'matched',el.dataset.card+' 揃いました')}matchSound(streak);feedback(a,b);locked=false;update();if(matched===Number($('level').value))finish();else showZoom(b)}else{streak=0;misses++;update();if(challenge.limit&&misses>=challenge.limit){finish(false,'お手つき制限に到達');return}showZoom(b);$('status').textContent=cardUi('もう一度、探してみよう。','Try another pair.');pending=setTimeout(()=>{for(const el of [a,b]){el.classList.remove('open');previewLabel(el,'down','裏面のカード')}locked=false;pending=null},zoom?1450:1100)}}
-function finish(won=true,reason=""){closeZoom();elapsed=Math.floor(clockMs()/1000);if(challenge.timed&&elapsed>=300){won=false;reason='時間切れ';elapsed=300}stop();resultLock(true);update();$('match-pop').classList.remove('celebrate');$('match-pop').textContent='';$('result-title').textContent=won?cardUi('CLEAR！','CLEAR!'):cardUi('挑戦終了','Challenge ended');if(!won){$('level').disabled=false;$('summary').textContent=cardUi(reason+`・${matched}組 / ${$('level').value}組・${moves}手`,(reason==='時間切れ'?'Time is up':reason==='お手つき制限に到達'?'Mistake limit reached':reason)+` · ${matched}/${$('level').value} pairs · ${moves} moves`);$('new-best').textContent='';$('result').hidden=false;$('status').textContent='';stopMusic();return}const k=recordKey(),b=saved[k];saved[k]={moves:b?Math.min(b.moves,moves):moves,time:b?.clockVersion===2?Math.min(b.time,elapsed):elapsed,clockVersion:2,...(b?.clockVersion===2&&b.legacyTime!==undefined?{legacyTime:b.legacyTime}:b&&b.clockVersion!==2?{legacyTime:b.time}:{}),...(isHard()?{streak:Math.max(b?.streak||0,maxStreak),perfect:(b?.perfect||false)||misses===0}: {})};persist();best();$('level').disabled=false;$('summary').textContent=cardUi(`${moves} 手・${fmt(elapsed)} でクリア！`,`Cleared in ${moves} moves · ${fmt(elapsed)}!`);$('new-best').textContent=(!b||moves<b.moves||b.clockVersion!==2||elapsed<b.time)?cardUi('自己ベスト更新！','New personal best!'):'';$('result').hidden=false;$('status').textContent='';$('match-pop').classList.remove('celebrate');$('match-pop').textContent='';stopMusic();winSound()}
+function stop(){globalThis.GameAnalytics?.end('abandon');closeZoom();resultLock(false);previewing=false;clearInterval(timer);clearTimeout(pending);timer=pending=null;active=false;first=null;locked=false;started=0;startedWall=null;maxClockMs=0}
+function start(){stop();globalThis.GameAnalytics?.newRound();$('play').classList.add('in-game');windowScroll();moves=matched=elapsed=streak=misses=maxStreak=0;challenge=options();$('match-pop').textContent='';$('match-pop').classList.remove('celebrate');startMusic();tune([[440,0,.18,.04],[659.25,.08,.25,.04],[880,.16,.3,.035]]);const n=Number($('level').value);items=shuffle(shuffle(deck.slice()).slice(0,n).flatMap(id=>[id,id]));const board=$('board');board.replaceChildren();board.dataset.level=String(n);board.style.setProperty('--cols',n===6?4:n===26?7:n===20?6:5);board.style.setProperty('--rows',n===6?3:n===10?4:n===26?8:n===20?7:6);board.style.setProperty('--wide-cols',n===6?6:n===10?10:n===15?10:n===20?10:13);board.style.setProperty('--wide-rows',n===6||n===10?2:n===15?3:4);$('level').disabled=true;$('result').hidden=true;$('status').textContent=cardUi('カードを2枚選んでね。','Choose two cards.');active=true;items.forEach((id,i)=>{const b=document.createElement('button');b.className='tile';b.style.setProperty('--deal',Math.min(i*23,600)+'ms');b.type='button';b.dataset.card=id;if(cardPreviewEnabled())b.dataset.previewIndex=String(i);previewLabel(b,'down',`カード ${i+1} 裏面`);const flip=document.createElement('span');flip.className='flip';for(const [file,cls] of [['back','back'],[id,'front']]){const im=document.createElement('img');im.src='game-assets/'+file+'.webp';im.className=cls;im.alt='';im.draggable=false;flip.append(im)}b.append(flip);b.addEventListener('click',()=>pick(b,i));board.append(b)});if(challenge.preview){previewing=true;locked=true;for(const b of board.children){b.classList.add('open');if(cardPreviewEnabled())previewLabel(b,'up','カード');}$('status').textContent=cardUi('5秒間、カードを覚えてね。','Memorize the cards for 5 seconds.');pending=setTimeout(()=>{for(const b of board.children){b.classList.remove('open');if(cardPreviewEnabled())previewLabel(b,'down','裏面のカード');}previewing=false;locked=false;pending=null;$('status').textContent=cardUi('カードを2枚選んでね。','Choose two cards.');if(challenge.timed)beginClock()},5000)}else if(challenge.timed)beginClock();update();best()}
+function pick(b,i){if(!active||zoomAt!==null||locked||b.disabled||b===first)return;beginClock();if(challenge.timed&&clockMs()>=300000){finish(false,'時間切れ');return}globalThis.GameAnalytics?.move({mode:isHard()?'challenge':'classic',difficulty:Number($('level').value)===6?'easy':Number($('level').value)===10?'normal':'hard'});b.classList.add('open');previewLabel(b,'up',`カード ${i+1} ${b.dataset.card}`);flipSound();if(!first){first=b;showZoom(b);return}const a=first;first=null;moves++;locked=true;update();if(a.dataset.card===b.dataset.card){matched++;streak++;maxStreak=Math.max(maxStreak,streak);for(const el of [a,b]){el.classList.add('matched');el.disabled=true;previewLabel(el,'matched',el.dataset.card+' 揃いました')}matchSound(streak);feedback(a,b);locked=false;update();if(matched===Number($('level').value))finish();else showZoom(b)}else{streak=0;misses++;update();if(challenge.limit&&misses>=challenge.limit){finish(false,'お手つき制限に到達');return}showZoom(b);$('status').textContent=cardUi('もう一度、探してみよう。','Try another pair.');pending=setTimeout(()=>{for(const el of [a,b]){el.classList.remove('open');previewLabel(el,'down','裏面のカード')}locked=false;pending=null},zoom?1450:1100)}}
+function finish(won=true,reason=""){closeZoom();elapsed=Math.floor(clockMs()/1000);if(challenge.timed&&elapsed>=300){won=false;reason='時間切れ';elapsed=300}globalThis.GameAnalytics?.end(won?'clear':reason==='時間切れ'?'timeout':'fail');stop();resultLock(true);update();$('match-pop').classList.remove('celebrate');$('match-pop').textContent='';$('result-title').textContent=won?cardUi('CLEAR！','CLEAR!'):cardUi('挑戦終了','Challenge ended');if(!won){$('level').disabled=false;$('summary').textContent=cardUi(reason+`・${matched}組 / ${$('level').value}組・${moves}手`,(reason==='時間切れ'?'Time is up':reason==='お手つき制限に到達'?'Mistake limit reached':reason)+` · ${matched}/${$('level').value} pairs · ${moves} moves`);$('new-best').textContent='';$('result').hidden=false;$('status').textContent='';stopMusic();return}const k=recordKey(),b=saved[k];saved[k]={moves:b?Math.min(b.moves,moves):moves,time:b?.clockVersion===2?Math.min(b.time,elapsed):elapsed,clockVersion:2,...(b?.clockVersion===2&&b.legacyTime!==undefined?{legacyTime:b.legacyTime}:b&&b.clockVersion!==2?{legacyTime:b.time}:{}),...(isHard()?{streak:Math.max(b?.streak||0,maxStreak),perfect:(b?.perfect||false)||misses===0}: {})};persist();best();$('level').disabled=false;$('summary').textContent=cardUi(`${moves} 手・${fmt(elapsed)} でクリア！`,`Cleared in ${moves} moves · ${fmt(elapsed)}!`);$('new-best').textContent=(!b||moves<b.moves||b.clockVersion!==2||elapsed<b.time)?cardUi('自己ベスト更新！','New personal best!'):'';$('result').hidden=false;$('status').textContent='';$('match-pop').classList.remove('celebrate');$('match-pop').textContent='';stopMusic();winSound()}
 $('start').onclick=()=>{if(!active||confirm(cardUi('今のゲームを終了して、新しく始めますか？','End this game and start a new one?')))start()};$('again').onclick=start;$('sound').onclick=()=>{sound=!sound;saved.sound=sound;persist();soundUI();if(sound)tone(600)};$('music').onclick=()=>{music=!music;saved.music=music;persist();soundUI();if(music)startMusic();else stopMusic()};$('level').onchange=()=>{stop();challenge=options();misses=0;challengeUI();$('board').replaceChildren();$('result').hidden=true;matched=moves=elapsed=0;update();best();$('status').textContent=cardUi('はじめるを押してね。','Tap Play to begin.')};soundUI();challengeUI();zoomUI();update();
 
-let menuFrom='home';function windowScroll(){if(typeof window!=='undefined'&&window.scrollTo)window.scrollTo(0,0)}function showView(id){windowScroll();for(const v of ['home','play','settings-panel','help-panel'])$(v).hidden=v!==id}function openMenu(id,from){menuFrom=from;if(from==='play'){closeZoom();tick()}stopMusic();showView(id);syncCardPreviewControls()}$('enter').onclick=()=>{tone(659);startMusic();showView('play')};$('home-settings').onclick=()=>openMenu('settings-panel','home');$('home-help').onclick=()=>openMenu('help-panel','home');$('play-settings').onclick=()=>openMenu('settings-panel','play');$('settings-close').onclick=()=>{showView(menuFrom);if(menuFrom==='play'){tick();if($('result').hidden)startMusic()}};$('help-close').onclick=()=>showView(menuFrom);$('go-home').onclick=()=>{if(active&&!confirm(cardUi('今のゲームを終了してホームに戻りますか？','End this game and return home?')))return;stop();$('level').disabled=false;challenge=options();misses=0;$('board').replaceChildren();$('result').hidden=true;matched=moves=elapsed=0;update();best();$('status').textContent=cardUi('難易度を選んで、はじめよう。','Choose a difficulty to begin.');$('play').classList.remove('in-game');showView('home');stopMusic()};
+let menuFrom='home';function windowScroll(){if(typeof window!=='undefined'&&window.scrollTo)window.scrollTo(0,0)}function showView(id){windowScroll();for(const v of ['home','play','settings-panel','help-panel'])$(v).hidden=v!==id;globalThis.GameAnalytics?.sync(cardPreviewLang,id==='play',id==='home'||id==='settings-panel'?$(id):null)}function openMenu(id,from){menuFrom=from;if(from==='play'){closeZoom();tick()}stopMusic();showView(id);syncCardPreviewControls()}$('enter').onclick=()=>{tone(659);startMusic();showView('play')};$('home-settings').onclick=()=>openMenu('settings-panel','home');$('home-help').onclick=()=>openMenu('help-panel','home');$('play-settings').onclick=()=>openMenu('settings-panel','play');$('settings-close').onclick=()=>{showView(menuFrom);if(menuFrom==='play'){tick();if($('result').hidden)startMusic()}};$('help-close').onclick=()=>showView(menuFrom);$('go-home').onclick=()=>{if(active&&!confirm(cardUi('今のゲームを終了してホームに戻りますか？','End this game and return home?')))return;stop();$('level').disabled=false;challenge=options();misses=0;$('board').replaceChildren();$('result').hidden=true;matched=moves=elapsed=0;update();best();$('status').textContent=cardUi('難易度を選んで、はじめよう。','Choose a difficulty to begin.');$('play').classList.remove('in-game');showView('home');stopMusic()};
 
 if(typeof document.addEventListener==='function'){document.addEventListener('visibilitychange',()=>{tick();if(document.hidden)stopMusic();else if(!$('play').hidden&&$('result').hidden)startMusic()});}
 
@@ -133,4 +365,4 @@ $('zoom-toggle').onclick=()=>{zoom=!zoom;saved.zoom=zoom;persist();closeZoom();z
 // Disable native hold menus and image dragging on the game surface only.
 for(const el of [$('board'),$('zoom-card')]){for(const type of ['contextmenu','dragstart','selectstart'])el.addEventListener(type,event=>event.preventDefault());}
 
-if(cardPreviewEnabled()){const panel=$('card-language-preview');panel.hidden=false;cardsApplyStatic(cardPreviewLang);zoomUI();soundUI();update();best();syncCardPreviewControls();$('card-lang-ja').onclick=()=>updateCardPreviewLanguage('ja');$('card-lang-en').onclick=()=>updateCardPreviewLanguage('en');}
+globalThis.GameAnalytics?.sync(cardPreviewLang,false,$('home'));if(cardPreviewEnabled()){const panel=$('card-language-preview');panel.hidden=false;cardsApplyStatic(cardPreviewLang);zoomUI();soundUI();update();best();syncCardPreviewControls();$('card-lang-ja').onclick=()=>updateCardPreviewLanguage('ja');$('card-lang-en').onclick=()=>updateCardPreviewLanguage('en');}
