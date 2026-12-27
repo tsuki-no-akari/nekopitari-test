@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>猫ゲーム ライフ実機検証</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6efe5;color:#38594f;font:16px/1.65 system-ui,sans-serif}main{max-width:540px;margin:auto;padding:20px 16px 40px}h1{font-size:24px;line-height:1.4}h2{font-size:19px;margin:0 0 10px}section{background:#fffcf6;border:1px solid #c6d3c1;border-radius:18px;padding:16px;margin:14px 0}button,select{font:inherit;color:#294e40;background:#e3efe6;border:1px solid #a8c4b2;border-radius:12px;padding:10px 12px;width:100%;min-height:48px;margin:5px 0}button:disabled{opacity:.55}button.primary{background:#345e50;color:white}p{margin:8px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 system-ui,sans-serif;color:#53675c}small{display:block}summary{cursor:pointer}dialog::backdrop{background:#21382b66}#result{font-weight:700}
+</style></head><body><main><h1>猫ゲーム ライフ実機検証</h1>
+<p>月の小さな灯り｜検証専用 24</p><small>本物のゲーム・広告ではありません。通常のゲーム記録やGoogleアナリティクスには送信しません。</small>
+<section><h2>一括診断</h2><p>5ライフ・広告回復・20分の回復計算・保存・二重消費をこの端末のブラウザで確認します。20分は待ちません。</p><button class="primary" id="run">一括診断を開始</button><p id="result" role="status">未実施</p><details><summary>確認の詳細</summary><pre id="log"></pre></details></section>
+<section><h2>実際の選択画面</h2><label for="game">ゲーム別の確認</label><select id="game"><option value="neko-powan">ねこぽわん</option><option value="nekopitari">ねこぴたり</option></select><label for="lang">表示言語</label><select id="lang"><option value="ja">日本語</option><option value="en">English</option></select><div id="life"></div><button id="start" class="primary">テスト開始（1ライフ消費）</button><p id="manual" role="status">5回消費すると選択画面が開けます。再読込しても検証ライフが保持されます。</p><small>一括診断は時間を進めて計算を確認します。手動テストは実際の20分回復と模擬広告を試せます。</small></section>
+</main><script>'use strict';(()=>{
+// Local-only optional challenge ledger. No SDK loading, real advertising or game save changes.
+// transact(fn) must commit a single state transition atomically, or reject.
+const games=['neko-powan','nekopitari'];
+const integer=(n,min=0)=>Number.isSafeInteger(n)&&n>=min;
+function createChallengeLedger({game,transact,now=Date.now,enabled=false,regularUsesEnergy=false,capacity,recoveryMs,adLimit,adWindowMs,offerMs,viewMs,attemptMs}){
+ if(!games.includes(game)||typeof transact!=='function'||![capacity,recoveryMs,adWindowMs,offerMs,viewMs,attemptMs].every(n=>integer(n,1))||!integer(adLimit))throw Error('invalid config');
+ const config=[capacity,recoveryMs,adLimit,adWindowMs,offerMs,viewMs,attemptMs,...(regularUsesEnergy?['regular']:[])].join(':');
+ const run=async action=>{
+  try{return await transact(game,old=>{
+   const wall=now();if(!integer(wall)||wall>Number.MAX_SAFE_INTEGER-Math.max(recoveryMs,offerMs,viewMs,attemptMs))throw Error('clock');
+   const s=old??{v:1,config,energy:capacity,next:null,last:wall,seq:0,attempt:null,offer:null,grants:[]};
+   if(s.v!==1||s.config!==config||!integer(s.energy)||s.energy>capacity||!integer(s.last)||!integer(s.seq)||!Array.isArray(s.grants)||!s.grants.every(x=>integer(x)&&x<=s.last)||!(s.next===null||integer(s.next,1))||(s.energy===capacity)!==(s.next===null))throw Error('invalid ledger');
+   // Clock moving backward cannot accelerate recovery or reset the cap.
+   const t=Math.max(wall,s.last);s.last=t;
+   if(s.next!==null&&t>=s.next){
+    const n=Math.min(capacity-s.energy,1+Math.floor((t-s.next)/recoveryMs));
+    s.energy+=n;s.next=s.energy===capacity?null:s.next+n*recoveryMs;
+   }
+   s.grants=s.grants.filter(x=>t-x<adWindowMs);
+   if(s.attempt&&t>=s.attempt.expires)s.attempt=null;
+   if(s.offer&&t>=s.offer.expires)s.offer=null;
+   const result=action(s,t);return {state:s,result};
+  })}catch{return null} // fail closed for enabled life-gated starts
+ };
+ const status=()=>run((s,t)=>({energy:s.energy,capacity,nextRecoveryAt:s.next,remainingMs:s.next===null?0:s.next-t,active:!!s.attempt,offerPending:!!s.offer,adRewardsRemaining:Math.max(0,adLimit-s.grants.length)}));
+ return Object.freeze({
+  status,
+  start:kind=>kind==='regular'?(regularUsesEnergy?run((s,t)=>{
+   if(!s.energy||s.offer)return null;
+   s.energy--;s.next??=t+recoveryMs;return {regular:true,id:++s.seq};
+  }):Promise.resolve({regular:true})):kind==='bonus'&&enabled?run((s,t)=>{
+   if(!s.energy||s.attempt||s.offer)return null;
+   s.energy--;s.next??=t+recoveryMs;s.attempt={id:++s.seq,expires:t+attemptMs};return {id:s.attempt.id};
+  }):Promise.resolve(null),
+  end:id=>run(s=>{if(s.attempt?.id!==id)return false;s.attempt=null;return true}),
+  offer:({eligible=false}={})=>enabled&&eligible===true?run((s,t)=>{
+   // Don't encourage watching if a free life will return during the offer.
+   if(s.energy!==0||s.attempt||s.offer||s.grants.length>=adLimit||s.next===null||s.next<=t+offerMs)return null;
+   s.offer={id:++s.seq,phase:'offered',expires:t+offerMs};return s.offer.id;
+  }):Promise.resolve(null),
+  accept:({id,eligible=false}={})=>run((s,t)=>{
+   if(!enabled||s.offer?.id!==id||s.offer.phase!=='offered')return false;
+   if(eligible!==true||s.energy!==0){s.offer=null;return false}
+   s.offer.phase='accepted';s.offer.expires=t+viewMs;return true;
+  }),
+  // Only the provider's completed-view callback may call this in future integration.
+  // Consent withdrawal after an accepted ad does not confiscate an earned reward.
+  viewed:id=>run((s,t)=>{
+   if(s.offer?.id!==id||s.offer.phase!=='accepted')return 0;
+   s.offer=null;if(s.energy>=capacity||s.grants.length>=adLimit)return 0;
+   s.energy++;s.grants.push(t);if(s.energy===capacity)s.next=null;return 1;
+  }),
+  dismiss:id=>run(s=>{if(s.offer?.id!==id)return false;s.offer=null;return true})
+ });
+}
+// IndexedDB transaction boundary; no storage of personal data, no network.
+// Dedicated DB and per-game key avoid altering game records or GA consent.
+function createIndexedDbChallengeStore(indexedDB){
+ const open=()=>new Promise((resolve,reject)=>{
+  const req=indexedDB.open('moon-life-device-check-v1',1);
+  req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('ledger'))req.result.createObjectStore('ledger')};
+  req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);req.onblocked=()=>reject(Error('blocked'));
+ });
+ return async (key,fn)=>{
+  const db=await open();
+  try{return await new Promise((resolve,reject)=>{
+   const tx=db.transaction('ledger','readwrite'),store=tx.objectStore('ledger');let result;
+   tx.oncomplete=()=>resolve(result);tx.onabort=()=>reject(tx.error||Error('aborted'));tx.onerror=()=>reject(tx.error);
+   const get=store.get(key);get.onsuccess=()=>{try{const next=fn(get.result);result=next.result;store.put(next.state,key)}catch{tx.abort()}};
+  })}finally{db.close()}
+ };
+}
+// Mock SDK integration boundary, NOT a live ad implementation.
+// request supplies callbacks of the local simulation only; must not load real advertising.
+function createRecoveryPreview({ledger,eligible,request}){
+ let busy=false;
+ return Object.freeze({
+  get busy(){return busy},
+  async show({confirm}){
+   if(busy||typeof confirm!=='function')return 'unavailable';
+   busy=true;let id=null;
+   const allowed=()=>{try{return eligible()===true}catch{return false}};
+   try{
+    if(!allowed())return 'unavailable';
+    id=await ledger.offer({eligible:true});if(id===null)return 'unavailable';
+    if(await confirm()!==true)return 'declined';
+    if(!await ledger.accept({id,eligible:allowed()}))return 'unavailable';
+    // The mocked provider resolves only a terminal outcome, after the view is completed.
+    const result=await request();
+    if(result!=='viewed')return result==='dismissed'?'dismissed':'unavailable';
+    return await ledger.viewed(id)===1?'recovered':'no-extra-life';
+   }catch{return 'unavailable'}
+   finally{try{if(id!==null)await ledger.dismiss(id)}finally{busy=false}}
+  }
+ });
+}
+// Normal and challenge rounds share a local balance per title. No SDK/network.
+const GAME_LIFE_CONFIG=Object.freeze({capacity:5,recoveryMs:20*60*1000,adLimit:3,adWindowMs:24*60*60*1000,offerMs:30000,viewMs:120000,attemptMs:3600000});
+function createGameLives({game,transact,now=Date.now,mockRecovery=null}){
+ // Only an explicitly injected local mock may enable recovery. No real provider in this bundle.
+ const mock=typeof mockRecovery?.request==='function'&&typeof mockRecovery?.eligible==='function';
+ const ledger=createChallengeLedger({game,transact:(key,fn)=>transact(key+(mock?':mock-life-v1':':normal-life-v1'),fn),now,...GAME_LIFE_CONFIG,regularUsesEnergy:true,enabled:mock});
+ const recovery=mock?createRecoveryPreview({ledger,eligible:mockRecovery.eligible,request:mockRecovery.request}):null;
+ let pending=false;
+ return Object.freeze({
+  status:ledger.status,
+  async recover(confirm){
+   if(pending||!recovery)return 'unavailable';
+   return recovery.show({confirm});
+  },
+  async requestStart(onStart){
+   if(pending||recovery?.busy)return 'busy';
+   pending=true;
+   try{
+    const ticket=await ledger.start('regular');
+    if(ticket){onStart();return 'started'}
+    const state=await ledger.status();
+    return !state?'storage':state.offerPending?'busy':state.energy>0?'retry':'empty';
+   }finally{pending=false}
+  }
+ });
+}
+// Mock recovery is confined to explicit localhost preview; never on a GitHub/public URL.
+function isLocalLifeMock(location){
+ try{return location.pathname.endsWith('/life-device-check.html')&&['http:','https:'].includes(location.protocol)}catch{return false}
+}
+function createLifePreviewUi({host,game,transact=(...args)=>createIndexedDbChallengeStore(host.indexedDB)(...args)}){
+ const mockMode=isLocalLifeMock(host.location);
+ const controller=createGameLives({game,transact,mockRecovery:mockMode?{eligible:()=>isLocalLifeMock(host.location)&&!host.document.hidden,request:mockAd}:null});
+ let panel=null,language=()=> 'ja',cached=null,readAt=0,refreshing=false,busy=false,details=false;
+ const en=()=>language()==='en';
+ const local=(ja,eng)=>en()?eng:ja;
+ function paint(){
+  if(!panel?.isConnected)return;
+  let message=local('ライフを確認中…','Checking lives…');
+  if(cached){
+   const ms=Math.max(0,cached.remainingMs-Math.max(0,Date.now()-readAt));
+   const seconds=Math.ceil(ms/1000);
+   message='♥ '+cached.energy+' / '+cached.capacity;
+   if(cached.energy<cached.capacity)message+='　'+local('次の回復まで ','Next life in ')+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+   if(!cached.energy)message+='　'+local('回復を待ってね','Please wait to recover');
+  }else if(readAt)message=local('ライフを保存できません。ブラウザの保存設定をご確認ください。','Lives unavailable. Check browser storage settings.');
+  if(mockMode)message+=' — '+local('模擬広告テスト（ライフ台帳は別）','Mock ad test (separate lives)');
+  if(details)message+=' — '+local('ライフの残数・回復時刻は端末のブラウザ内に保存されます。この試作版では広告は配信しません。','Your life balance and recovery time are stored in your browser. Ads are not served in this preview.');
+  if(panel.textContent!==message)panel.textContent=message;
+ }
+ async function refresh(){
+  if(refreshing)return;
+  refreshing=true;
+  try{cached=await controller.status();readAt=Date.now();paint()}finally{refreshing=false}
+ }
+ function mount(target,getLanguage,showDetails=false){
+  language=getLanguage;details=showDetails;
+  if(!target){panel?.remove();panel=null;return}
+  if(!panel?.isConnected||panel.parentNode!==target){
+   panel?.remove();panel=host.document.createElement('p');panel.className='game-life-panel';
+   panel.style.cssText='margin:8px auto;padding:8px 10px;border-radius:12px;border:1px solid #b5c8bd;background:#fffaf0;color:#465d54;text-align:center;font-size:14px;line-height:1.5;max-width:100%;box-sizing:border-box';
+   target.prepend(panel);
+  }
+  paint();if(Date.now()-readAt>1000)void refresh();
+ }
+ // Accessible, explicit choices. Default focus is a safe cancellation, not the ad.
+ function choose(title,message,choices,timeout=25000){
+  return new Promise(resolve=>{
+   const d=host.document.createElement('dialog');
+   if(typeof d.showModal!=='function'){host.alert(title+'\n'+message);resolve(null);return}
+   d.className='life-recovery-dialog';
+   d.style.cssText='border:1px solid #b5c8bd;border-radius:20px;background:#fffaf0;color:#465d54;padding:22px;max-width:min(340px,85vw);box-sizing:border-box;text-align:center;box-shadow:0 8px 36px #33443a33';
+   d.setAttribute('aria-label',title);
+   const h=host.document.createElement('h2');h.textContent=title;d.append(h);
+   const p=host.document.createElement('p');p.textContent=message;p.style.whiteSpace='pre-line';d.append(p);
+   let finished=false,timer;
+   const close=value=>{if(finished)return;finished=true;host.clearTimeout(timer);host.document.removeEventListener('visibilitychange',hidden);if(d.open)d.close();d.remove();resolve(value)};
+   const hidden=()=>{if(host.document.hidden)close(null)};
+   for(const [value,label] of choices){
+    const b=host.document.createElement('button');b.type='button';b.textContent=label;
+    b.style.cssText='display:block;width:100%;margin:10px 0;padding:12px;border:1px solid #99b5a5;border-radius:12px;background:#e7efe8;color:#294e40;font:inherit';
+    if(value===null)b.autofocus=true;b.onclick=()=>close(value);d.append(b);
+   }
+   d.addEventListener('cancel',e=>{e.preventDefault();close(null)});
+   host.document.body.append(d);
+   host.document.addEventListener('visibilitychange',hidden);
+   timer=host.setTimeout(()=>close(null),timeout);
+   try{d.showModal()}catch{close(null)}
+  });
+ }
+ async function mockAd(){
+  if(!mockMode)return 'unavailable';
+  return await choose(local('模擬広告（開発用）','Mock ad (development only)'),local('本物の広告も通信もありません。完了・中断・配信なしを試せます。','No real ad or network. Simulate completion, dismissal or no fill.'),[
+   ['viewed',local('完了を模擬','Simulate completion')],
+   ['unavailable',local('配信なしを模擬','Simulate no fill')],
+   [null,local('中断する','Dismiss')]
+  ],60000)??'dismissed';
+ }
+ async function exhausted(){
+  const state=await controller.status();
+  if(!state)return 'storage';
+  if(state.energy>0)return 'retry';
+  const sec=Math.ceil(state.remainingMs/1000);
+  const wait=local('次の自然回復まで ','Next free life in ')+Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');
+  // Wait only when ads are disabled, exhausted, busy or free recovery is imminent.
+  const canMock=mockMode&&!state.offerPending&&state.adRewardsRemaining>0&&state.remainingMs>GAME_LIFE_CONFIG.offerMs;
+  if(!canMock){
+   const note=mockMode&&state.adRewardsRemaining===0?local('広告回復の上限に達しました。','Ad recovery limit reached.'):local('時間で無料回復します。','Lives recover for free over time.');
+   await choose(local('ライフがなくなりました','No lives left'),wait+'\n'+note,[[null,local('回復を待つ','Wait to recover')]]);
+   return 'empty';
+  }
+  const result=await controller.recover(async()=>{
+   const selection=await choose(local('もう少し遊ぶ？','Play a little longer?'),wait+'\n'+local('模擬広告完了でライフ1回復。残り ','Complete a mock ad for one life. Remaining: ')+state.adRewardsRemaining,[
+    ['watch',local('模擬広告を見る（＋1）','Watch mock ad (+1 life)')],
+    [null,local('回復を待つ','Wait to recover')]
+   ]);
+   return selection==='watch';
+  });
+  if(result==='recovered'){
+   await refresh();
+   await choose(local('ライフが1つ回復しました','One life restored'),local('もう一度はじめるボタンを押すと遊べます。','Tap Play again to start a game.'),[[null,local('閉じる','Close')]]);
+  }else if(result!=='declined'){
+   await choose(local('広告回復は完了しませんでした','Ad recovery did not complete'),local('自然回復を待つか、改めてお試しください。','Wait for free recovery or try again.'),[[null,local('閉じる','Close')]]);
+  }
+  return result;
+ }
+ // Refresh persisted state on visibility changes, and while the indicator is visible.
+ host.setInterval(()=>{if(panel?.isConnected&&!host.document.hidden&&panel.getClientRects().length){paint();if(Date.now()-readAt>=10000||(cached?.remainingMs>0&&Date.now()-readAt>=cached.remainingMs))void refresh()}},1000);
+ host.document.addEventListener('visibilitychange',()=>{if(!host.document.hidden)void refresh()});
+ return Object.freeze({mount,async start(onStart,getLanguage){
+  if(busy)return 'busy';busy=true;
+  language=getLanguage;
+  const root=host.document.querySelector('main')||host.document.body;
+  const wasInert=root.inert;root.inert=true;
+  try{
+   let result=await controller.requestStart(onStart);
+   await refresh();
+   if(result==='empty')result=await exhausted();
+   if(result==='retry')host.alert(local('ライフが回復しました。もう一度はじめるを押してください。','A life has recovered. Tap Play again.'));
+   await refresh();
+   if(result==='storage')host.alert(local('ライフを保存できないため開始できません。ブラウザの保存設定をご確認ください。','Cannot start: life storage is unavailable. Check browser storage settings.'));
+   return result;
+  }finally{root.inert=wasInert;busy=false}
+ }});
+}
+// Shared diagnostic flow. No production data or actual ads; synthetic clock validates 20-minute math.
+async function runLifeDeviceCheck({transact,report=()=>{}}){
+ let checks=0;
+ const check=(condition,label)=>{if(!condition)throw Error(label);checks++;report(label)};
+ for(const game of ['neko-powan','nekopitari']){
+  let time=1000000,requests=0,outcome='viewed';
+  const mockRecovery={eligible:()=>true,request:async()=>{requests++;return outcome}};
+  const make=()=>createGameLives({game,transact,now:()=>time,mockRecovery});
+  let a=make(),starts=0;
+  check((await a.status())?.energy===5,game+'：初期ライフ5');
+  for(let i=0;i<5;i++)check(await a.requestStart(()=>starts++)==='started',game+'：開始'+(i+1));
+  check(await a.requestStart(()=>starts++)==='empty'&&starts===5,game+'：6回目は開始不可');
+  a=make();check((await a.status())?.energy===0,game+'：保存データ再読込');
+  check(await a.recover(async()=>false)==='declined'&&requests===0,game+'：待つ選択で広告なし');
+  outcome='dismissed';check(await a.recover(async()=>true)==='dismissed',game+'：中断で回復なし');
+  outcome='unavailable';check(await a.recover(async()=>true)==='unavailable',game+'：配信なし');
+  const s=await a.status();check(s?.energy===0&&s?.adRewardsRemaining===3,game+'：中断・配信なし後も0、回復枠3');
+  outcome='viewed';
+  for(let i=0;i<3;i++){
+   check(await a.recover(async()=>true)==='recovered',game+'：広告完了'+(i+1));
+   check((await a.status())?.energy===1,game+'：1回復');
+   check(await a.requestStart(()=>starts++)==='started',game+'：回復後に遊べる');
+  }
+  check(await a.recover(async()=>true)==='unavailable',game+'：4回目の広告回復なし');
+  time+=c.recoveryMs-1;check((await a.status())?.energy===0,game+'：20分直前');
+  time++;check((await a.status())?.energy===1,game+'：20分で自然回復');
+  const b=make();
+  const r=await Promise.all([a.requestStart(()=>starts++),b.requestStart(()=>starts++)]);
+  check(r.filter(x=>x==='started').length===1,game+'：並行消費1回だけ');
+  check((await b.status())?.energy===0,game+'：残数0');
+ }
+ return checks;
+}
+const $=id=>document.getElementById(id);
+const base=(...args)=>createIndexedDbChallengeStore(window.indexedDB)(...args);
+const languages=()=>$('lang').value;
+const views=Object.fromEntries(['neko-powan','nekopitari'].map(game=>[game,createLifePreviewUi({host:window,game,transact:(key,fn)=>base('manual:'+key,fn)})]));
+function mount(){for(const [game,ui] of Object.entries(views))ui.mount(game===$('game').value?$('life'):null,languages,true)}
+// Unmount both before mounting chosen view to avoid removing the other panel.
+function remount(){for(const ui of Object.values(views))ui.mount(null,languages);mount()}
+$('game').onchange=remount;$('lang').onchange=remount;remount();
+let busy=false;
+$('start').onclick=async()=>{if(busy)return;busy=true;$('start').disabled=true;
+try{const r=await views[$('game').value].start(()=>{$('manual').textContent='テスト開始：1ライフ消費しました。'},languages);
+ if(r==='recovered')$('manual').textContent='模擬広告完了：1ライフ回復しました。';
+ else if(r!=='started')$('manual').textContent='テスト結果：'+({empty:'回復待ち',declined:'回復を待つ',dismissed:'途中終了・回復なし',unavailable:'広告なし・回復なし',storage:'保存不可',retry:'回復済み、再度開始してください',busy:'処理中'}[r]||r);
+}catch(e){$('manual').textContent='確認できません：'+e.message}
+finally{busy=false;$('start').disabled=false}};
+$('run').onclick=async()=>{if(busy)return;busy=true;$('run').disabled=true;$('start').disabled=true;$('result').textContent='診断中…';$('log').textContent='';
+const nonce=globalThis.crypto?.randomUUID?.()||String(Date.now())+'-'+Math.random();
+try{const n=await runLifeDeviceCheck({transact:(key,fn)=>base('auto:'+nonce+':'+key,fn),report:label=>{$('log').textContent+='✓ '+label+'\n'}});
+$('result').textContent='合格 '+n+' / '+n+' 件';
+}catch(e){$('result').textContent='確認が必要：'+e.message}
+finally{busy=false;$('run').disabled=false;$('start').disabled=false}};
+})();</script></body></html>
